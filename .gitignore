@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.pyc
+venv/
+
+# File che gli script creano quando girano sulla Raspberry (dentro la cartella clonata):
+# ignorati, così "git pull" non va in conflitto con i dati locali
+system.log
+logs.json
+unsent_logs.json
+stato_temporizzazione.json
+stato_temporizzazione.json.tmp
+MANUTENZIONE
+test_strato.log
+test_strato_cicli.csv
+stato_test_strato.json
+stato_test_strato.json.tmp
+
+# Documenti interni (relazioni, log MPPT): non vanno nel repository pubblico
+*.docx
+*.xlsx
+*.xlsb

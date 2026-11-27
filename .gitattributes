@@ -1,0 +1,6 @@
+# Fine riga LF nel repository e sulle Raspberry, anche se i file vengono modificati su Windows
+* text=auto eol=lf
+*.docx binary
+*.xlsx binary
+*.pdf binary
+*.png binary

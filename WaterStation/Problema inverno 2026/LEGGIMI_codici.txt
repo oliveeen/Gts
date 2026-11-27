@@ -1,0 +1,146 @@
+CODICI PER LA TEMPORIZZAZIONE DELLA RASPBERRY (Strato Pi Base) - Problema inverno 2026
+====================================================================================
+Scritto il 27/11/2026. Provati solo in simulazione su PC (WSL, Strato e strumenti finti):
+NON ancora provati su una Raspberry reale.
+
+CONTENUTO
+  test_strato\test_temporizzazione_strato.py   prova veloce: la Strato spegne e riaccende la Raspberry?
+                                               con che tempi? (da usare sulla stazione di Salerno in ufficio)
+  main_temporizzato\main.py                    main di Alfredo (versione commentata) + temporizzazione Strato
+
+IDEA
+  Dopo la misura di ogni ora la Raspberry si spegne in modo pulito, la Strato Pi Base le
+  toglie corrente e la riaccende 3 minuti prima dell'ora successiva. Modem e sensori restano
+  accesi. Risparmio atteso: circa 3,5-4 W su 5,7 W, cioè circa 75-85 Wh al giorno (stima da
+  datasheet, da confermare con misura).
+  Funzioni della Strato usate (Strato Pi Base User Guide p.23, e "Strato Pi Logic Controller
+  Advanced Configuration Guide" di Sfera Labs, comandi XPW/XPO):
+    down_delay (XPW)  secondi tra l'avvio del ciclo e il taglio della corrente (fabbrica 60)
+    off_time   (XPO)  secondi senza corrente (fabbrica 5, minimo 1, massimo 99999)
+  I due valori NON sono permanenti: si riscrivono prima di ogni spegnimento. Non usare mai
+  il salvataggio permanente (XCCS / mcu/config = S): la memoria regge 100.000 scritture.
+
+
+------------------------------------------------------------------------------------
+1) PREREQUISITO: MODULO KERNEL DELLA STRATO (sulla Raspberry di prova)
+------------------------------------------------------------------------------------
+La guida di configurazione di Alfredo NON lo installa (né il modulo né l'RTC): va fatto.
+Istruzioni aggiornate: https://github.com/sfera-labs/strato-pi-kernel-module
+  - aggiungere il repository APT di Sfera Labs (https://github.com/sfera-labs/apt#install)
+  - sudo apt update && sudo apt install stratopi-dkms
+  - aggiungere la riga  dtoverlay=stratopi  in /boot/firmware/config.txt
+  - (facoltativo) sudo usermod -a -G stratopi <utente>   per usarlo senza sudo
+  - sudo reboot
+Dopo il riavvio deve esistere la cartella /sys/class/stratopi/.
+Il modulo richiede firmware della Strato >= 4.0 (si legge in /sys/class/stratopi/mcu/fw_version).
+Piano B se il firmware è più vecchio: modulo "soft_uart" (https://github.com/sfera-labs/soft_uart)
+caricato con gpio_tx=13 gpio_rx=19 -> /dev/ttySOFT0; lo script di test lo usa da solo
+(--backend seriale) ma serve pyserial, quindi va lanciato con il python del venv.
+Il main temporizzato invece usa SOLO il modulo kernel.
+
+
+------------------------------------------------------------------------------------
+2) PROVA DELLA STRATO A SALERNO (test_temporizzazione_strato.py)
+------------------------------------------------------------------------------------
+Copiare la cartella test_strato sulla Raspberry (es. ~/Desktop/test_strato).
+Durante la prova fermare il main della stazione, che altrimenti gira ad ogni riaccensione:
+    sudo systemctl disable --now stazione_salerno.service
+    (a fine prova:  sudo systemctl enable --now stazione_salerno.service)
+
+  a) Controllo, sola lettura:
+       sudo python3 test_temporizzazione_strato.py info
+     Guardare: modulo stratopi caricato, firmware, parametri; NTP sincronizzato; RTC presente
+     o assente; utente del servizio della stazione; riavvio nel crontab.
+
+  b) Prova a secco (scrive i tempi, li rilegge, rimette quelli di fabbrica, non spegne):
+       sudo python3 test_temporizzazione_strato.py ciclo --spento 3000 --a-secco
+
+  c) Un ciclo breve, controllato a vista (spento 2 minuti):
+       sudo python3 test_temporizzazione_strato.py ciclo --spento 120
+     La Raspberry si spegne; dopo ~30 s la Strato toglie corrente (LED spenti); dopo 2 min
+     la riaccende. Lo script si rilancia da solo all'avvio e scrive i tempi.
+
+  d) Più cicli allineati, come farà il main (marca ogni 10 min, pronta 3 min prima):
+       sudo python3 test_temporizzazione_strato.py ciclo --allinea 10 --ripeti 6
+     Dura circa un'ora. Per fermarla: sudo python3 test_temporizzazione_strato.py annulla
+
+  e) Uno spegnimento lungo, come in stazione (~50 min):
+       sudo python3 test_temporizzazione_strato.py ciclo --allinea 60
+
+  f) Risultati:
+       sudo python3 test_temporizzazione_strato.py riepilogo
+     (oppure test_strato_cicli.csv e test_strato.log nella stessa cartella)
+     scarto   = avvio reale del kernel - avvio previsto (atteso: pochi secondi)
+     script   = secondi dall'avvio del kernel alla partenza degli script
+     sync     = secondi dall'avvio del kernel all'ora sincronizzata NTP
+     margine  = secondi di anticipo sulla marca a ora sincronizzata (deve restare > 0
+                con buon margine: con anticipo 180 s ci si aspetta 60-120 s)
+     parametri_dopo_riavvio: dice se la Strato conserva i tempi e se down_enabled torna a 0
+     (se restasse a 1 la Raspberry potrebbe rispegnersi da sola: va segnalato prima di
+     andare avanti).
+
+  Misura utile durante lo spegnimento: corrente assorbita dalla Strato a Raspberry spenta
+  (multimetro in serie sul suo + di alimentazione). È il consumo che resta nei ~55 minuti
+  di spegnimento di ogni ora.
+
+
+------------------------------------------------------------------------------------
+3) MAIN TEMPORIZZATO (main_temporizzato\main.py)
+------------------------------------------------------------------------------------
+Base: SCRIPT\SCRIPT_CORRENTOMETRO_SONDA_SENSORE\main.py.txt (main di Alfredo commentato,
+stesso codice della Raspberry di Bagnoli 2, BUOY_ID 3). Verificato con confronto dell'AST:
+tutte le funzioni di lettura strumenti, file e invio sono IDENTICHE all'originale, e così
+le costanti; il corpo del ciclo (A-D) è uguale salvo i rami MODALITA_PROVA.
+
+Cosa fa a ogni accensione:
+  1. aspetta l'ora sincronizzata (NTP, max 120 s; se no, RTC se presente);
+  2. se manca meno di 10 min all'ora aspetta che scocchi, altrimenti misura subito
+     (come l'originale dopo un'accensione a metà ora); non rimisura un'ora già misurata;
+  3. misura, salva, invia: identico all'originale;
+  4. programma la Strato e si spegne in modo pulito; riaccensione 180 s prima dell'ora dopo.
+
+Quando NON spegne (e lavora come l'originale: acceso, una misura all'ora):
+  - /sys/class/stratopi assente (modulo non installato) o la Strato rifiuta i parametri;
+  - ora non sincronizzata (né NTP né RTC);
+  - esiste il file MANUTENZIONE nella cartella del main (touch MANUTENZIONE / rm MANUTENZIONE);
+  - dopo la misura delle ore in ORE_SEMPRE_ACCESO (default le 12: finestra giornaliera di
+    un'ora per collegarsi da remoto, costa ~4 Wh/giorno).
+  In ogni caso la Raspberry si riaccende entro un'ora (SPENTO_MAX_S): un errore di calcolo
+  non può lasciare la stazione spenta.
+
+Parametri nuovi (in testa al file, sezione "CONFIGURAZIONE TEMPORIZZAZIONE STRATO"):
+  TEMPORIZZAZIONE_ATTIVA, PERIODO_S (3600), ANTICIPO_RISVEGLIO_S (180, da regolare con il
+  test), ATTESA_SPEGNIMENTO_S (30), SPENTO_MIN_S, SPENTO_MAX_S, FINESTRA_ATTESA_ORA_S,
+  ATTESA_SYNC_MAX_S, ACCETTA_RTC, ORE_SEMPRE_ACCESO, MODALITA_PROVA.
+Nel log (system.log / journalctl) a ogni avvio c'è una riga "Avvio: kernel partito alle ...,
+main avviato dopo ... s, ora NTP dopo ... s | risveglio programmato per le ... (scarto ...)".
+
+Prova in ufficio (Salerno), dopo il punto 2:
+  - copiare main.py in una cartella NUOVA (non sovrascrivere il main di Salerno), con
+    MODALITA_PROVA = True (niente strumenti, niente invio al server) e PERIODO_S = 600
+    (un ciclo ogni 10 minuti);
+  - lanciarlo come servizio di prova al posto di stazione_salerno.service, con il python
+    del venv e senza "User=" (gira come root), Restart=always come quello originale;
+  - controllare in logs.json un record ogni 10 minuti e in system.log le righe di avvio.
+
+Installazione a Bagnoli (solo dopo le prove):
+  - modulo kernel come al punto 1, poi "info" con lo script di test;
+  - copia di sicurezza del main.py attuale, poi sostituzione con questo
+    (MODALITA_PROVA = False, PERIODO_S = 3600, ANTICIPO_RISVEGLIO_S dal test);
+  - se il servizio bagnoli.service ha "User=": aggiungere l'utente al gruppo stratopi e
+    permettergli "systemctl poweroff" senza password (regola sudoers);
+  - il riavvio giornaliero nel crontab (12:59:45) diventa inutile; se resta non fa danni.
+
+
+------------------------------------------------------------------------------------
+4) PUNTI APERTI (da discutere insieme al miglioramento del codice di Alfredo)
+------------------------------------------------------------------------------------
+  - MAX_RETRIES = 60: se un sensore non risponde, ogni ciclo perde ~3 min per sensore
+    (60 x 3 s). Prima era tempo gratis, ora è tempo di Raspberry accesa: ~0,2 Wh a ciclo.
+  - Watchdog hardware della Strato: oggi non è usato. Riaccenderebbe la Raspberry anche se si
+    blocca durante la finestra di accensione (oggi resterebbe bloccata, come già adesso).
+  - RTC della Strato (MCP79410) non configurato: senza RTC l'ora alla riaccensione dipende da
+    NTP via modem. Configurarlo (dtoverlay=i2c-rtc,mcp7941x, da verificare) rende il main
+    indipendente dalla rete per l'orario.
+  - Modem e sensori restano accesi: un relè comandato da un GPIO libero (es. GPIO26) li
+    potrebbe spegnere insieme alla Raspberry (altro ~1,5-2 W).
