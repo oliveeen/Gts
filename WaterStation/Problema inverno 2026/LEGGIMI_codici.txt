@@ -1,12 +1,17 @@
 CODICI PER LA TEMPORIZZAZIONE DELLA RASPBERRY (Strato Pi Base) - Problema inverno 2026
 ====================================================================================
-Scritto il 27/11/2026. Provati solo in simulazione su PC (WSL, Strato e strumenti finti):
-NON ancora provati su una Raspberry reale.
+Scritto il 27/11/2026, aggiornato il 30/11/2026.
+  - test_temporizzazione_strato.py: PROVATO sulla stazione di Salerno il 30/11/2026 (risultati al punto 2).
+  - i due main temporizzati: provati solo in simulazione su PC (WSL, Strato e strumenti finti),
+    NON ancora su una Raspberry reale.
 
 CONTENUTO
   test_strato\test_temporizzazione_strato.py   prova veloce: la Strato spegne e riaccende la Raspberry?
                                                con che tempi? (da usare sulla stazione di Salerno in ufficio)
   main_temporizzato\main.py                    main di Alfredo (versione commentata) + temporizzazione Strato
+                                               (Bagnoli 2, BUOY_ID 3, con correntometro)
+  Nisida\main.py                               copia del main che gira a Nisida (BUOY_ID 2), NON modificata
+  Nisida\main_temporizzato\main.py             main di Nisida + temporizzazione Strato (punto 4)
 
 IDEA
   Dopo la misura di ogni ora la Raspberry si spegne in modo pulito, la Strato Pi Base le
@@ -83,6 +88,15 @@ Durante la prova fermare il main della stazione, che altrimenti gira ad ogni ria
   (multimetro in serie sul suo + di alimentazione). È il consumo che resta nei ~55 minuti
   di spegnimento di ogni ora.
 
+  RISULTATI DI SALERNO (30/11/2026; Raspberry Pi 4, Raspberry Pi OS trixie, kernel 6.18.50)
+    - modulo stratopi installato dal repository APT di Sfera Labs; firmware della Strato 4.4/05
+    - spento 120 s: scarto +10,3 s; spento 300 s: scarto +10,1 s -> lo scarto è fisso (è il
+      tempo del bootloader della Raspberry 4 prima del kernel), il timer della Strato è preciso
+    - script partito 10 s dopo il kernel; ora NTP sincronizzata 38 s dopo il kernel
+    - dopo la riaccensione la Strato è ai valori di fabbrica (down_enabled 0, down_delay 60,
+      off_time 5): non può rispegnere da sola, i tempi vanno riscritti ogni volta (i main lo fanno)
+    - da fare: un ciclo lungo (--spento 3000) e la misura della corrente a Raspberry spenta
+
 
 ------------------------------------------------------------------------------------
 3) MAIN TEMPORIZZATO (main_temporizzato\main.py)
@@ -133,7 +147,97 @@ Installazione a Bagnoli (solo dopo le prove):
 
 
 ------------------------------------------------------------------------------------
-4) PUNTI APERTI (da discutere insieme al miglioramento del codice di Alfredo)
+4) MAIN TEMPORIZZATO DI NISIDA (Nisida\main_temporizzato\main.py)
+------------------------------------------------------------------------------------
+Base: Nisida\main.py, copia del main che gira a Nisida (BUOY_ID 2, sonda ID 6 MODELLO_B,
+sensore ID 8, MAX_RETRIES 10), che resta INVARIATA. Il nuovo file è costruito copiando
+l'originale riga per riga; verificato con confronto dell'AST: tutte le funzioni e le
+costanti dell'originale sono IDENTICHE, il corpo del ciclo è uguale salvo i rami MODALITA_PROVA.
+
+Funzionamento (versione definitiva del 30/11, "misura appena pronta"):
+  - la Strato ridà corrente ANTICIPO_RISVEGLIO_S = 300 s (5 minuti) prima dell'ora piena,
+    es. alle 14:55 per l'ora delle 15:00;
+  - appena il main è pronto (ora NTP sincronizzata, ~14:56) misura SUBITO, invia, scrive i
+    log e rispegne (~14:57); la Strato toglie corrente 30 s dopo e la ridà alle 15:55.
+    Raspberry accesa ~2,5 minuti all'ora invece di 60;
+  - il record ha l'orario di quando è stato fatto (~14:56), non 15:00; l'invio è sempre
+    concluso prima delle 15:00;
+  - i 5 minuti: avvio ~1,0 min (prova di Salerno) + misura nel caso peggiore ~1,1 min
+    (sonda e sensore muti, 10 tentativi da ~3 s ciascuno) + invio nel caso peggiore ~0,8 min
+    (timeout 25 s + 25 s) + 2 min di margine = 4,9 -> 5. Simulato anche il caso peggiore di
+    tutto insieme più NTP lento (120 s): invio concluso 12 s prima delle :00. Se cambiano
+    MAX_RETRIES, RETRY_DELAY o il timeout Modbus, l'anticipo va ricalcolato.
+  - Come sa se un'ora è già stata misurata: NON guarda i log né l'esito dell'invio, ma
+    stato_temporizzazione.json ("ultimo_campione" = l'ora piena dell'ultima misura), scritto
+    subito dopo ogni misura in modo atomico (file temporaneo + rename). Se il file manca o è
+    illeggibile si misura comunque: al massimo un record in più, mai uno in meno.
+  - Accensione non programmata (ritorno della corrente, riavvio): se la misura dell'ora
+    corrente manca la fa subito, come l'originale; se però la misura successiva è a meno di
+    10 minuti (FINESTRA_ATTESA_S) aspetta quella, per non fare due record a pochi minuti.
+  - Se resta acceso (MANUTENZIONE, finestra delle 12, Strato assente, ora non sincronizzata,
+    permesso mancante) misura ogni ora alle :55, all'apertura della finestra.
+  - Prima di spegnere controlla di avere il permesso di farlo (root, oppure regola sudoers):
+    se manca resta acceso e lo scrive nel log, invece di lasciare che la Strato tagli la
+    corrente a sistema acceso.
+  - MAX_BUFFER_SIZE deve restare 1 (come oggi): se fosse più grande, all'avvio scrive un
+    avviso nel log.
+
+LOG DURANTE LO SPEGNIMENTO: il main di Nisida scrive solo nel ciclo di misura (system.log,
+logs.json, unsent_logs.json); tra una misura e l'altra dorme e basta, quindi con la
+Raspberry spenta non si perde nulla. Prima di spegnere: flush dei log, sync del disco,
+eventuale record in memoria salvato in unsent_logs.json. Cosa cambia nei file:
+  - logs.json: un record all'ora come oggi, ma con orario ~:56 invece di :00;
+  - system.log: a ogni accensione 4-5 righe in più ("Avvio Stazione", "Avvio: kernel...",
+    "Strato: ...", "Misura per l'ora delle ...", "Spegnimento: ..."), ~120 righe al giorno;
+  - stato_temporizzazione.json: nuovo, ultima ora misurata e ultimo spegnimento.
+Da controllare sulla stazione, perché non dipende dal main: altri lavori pianificati che
+girerebbero mentre la Raspberry è spenta (sudo crontab -l; crontab -l; systemctl list-timers).
+Il riavvio delle 12:59 nel crontab di root non scatta più: la Raspberry resta accesa dalla
+misura delle ~11:56 (ORE_SEMPRE_ACCESO) a quella delle 12:55 e poi si spegne. Se a quell'ora
+fosse accesa per altri motivi, si riavvia e non misura due volte (le 13 sono già coperte).
+
+Rischi su log e letture (risposta del 30/11):
+  - Lettura fallita: come nell'originale il record parte lo stesso con -1 e il messaggio di
+    errore; l'ora conta come misurata (non si riprova fino all'ora dopo).
+  - Invio fallito: come nell'originale il record va in unsent_logs.json e riparte con
+    l'invio dell'ora successiva (simulato: server giù 70 min -> 3 record inviati insieme).
+  - Spegnimento: avviene solo dopo scrittura dei log, flush e sync, quindi non aggiunge
+    rischi di file scritti a metà.
+  - Rischi già presenti nell'originale, non introdotti dalla temporizzazione: load_unsent_logs
+    svuota unsent_logs.json PRIMA dell'invio e save_unsent_logs riscrive il file senza
+    scrittura atomica; un taglio di corrente brusco (batteria, BMS) proprio in quei secondi
+    può perdere la coda dei record non inviati (logs.json li conserva comunque). Da
+    sistemare nel miglioramento del codice di Alfredo.
+  - Un blocco del programma tra la misura e il salvataggio dello stato porta al massimo a una
+    misura in più al riavvio.
+
+Prova in ufficio (Salerno), prima di Nisida:
+  - copiare main_temporizzato\main.py in una cartella NUOVA, con MODALITA_PROVA = True e
+    PERIODO_S = 1200 (un ciclo ogni 20 minuti, riaccensione 5 minuti prima di :00/:20/:40;
+    con 600 lo spento sarebbe di soli ~3 minuti);
+  - lanciarlo come servizio di prova al posto di stazione_salerno.service (come al punto 3);
+  - controllare in logs.json un record ogni 20 minuti e in system.log le righe "Avvio" e
+    "Spegnimento".
+
+Installazione a Nisida (solo dopo la prova):
+  1. Controllare OS e servizio:  cat /etc/os-release; uname -r;
+     grep -l main.py /etc/systemd/system/*.service; systemctl cat <servizio>
+  2. Modulo kernel come al punto 1 (repository Sfera, linux-headers-$(uname -r), stratopi-dkms,
+     dtoverlay=stratopi, riavvio), poi "info" con lo script di test.
+  3. Se il servizio ha "User=<utente>" (il main NON gira come root):
+       sudo usermod -a -G stratopi <utente>
+       echo '<utente> ALL=(root) NOPASSWD: /usr/bin/systemctl --no-block poweroff' | sudo tee /etc/sudoers.d/poweroff-stazione
+       sudo chmod 440 /etc/sudoers.d/poweroff-stazione
+       sudo visudo -c        (deve rispondere che i file sono "parsed OK")
+  4. Nella cartella della stazione: cp main.py main_originale.py, poi copiare il nuovo main.py
+     (MODALITA_PROVA = False, PERIODO_S = 3600) e riavviare il servizio.
+  5. Nel log all'avvio deve comparire "permesso di spegnere: root" oppure "sudo"; se c'è
+     "MANCANTE" la stazione resta accesa come oggi.
+  Per tornare indietro: rimettere main_originale.py al posto di main.py e riavviare il servizio.
+
+
+------------------------------------------------------------------------------------
+5) PUNTI APERTI (da discutere insieme al miglioramento del codice di Alfredo)
 ------------------------------------------------------------------------------------
   - MAX_RETRIES = 60: se un sensore non risponde, ogni ciclo perde ~3 min per sensore
     (60 x 3 s). Prima era tempo gratis, ora è tempo di Raspberry accesa: ~0,2 Wh a ciclo.
@@ -144,3 +248,10 @@ Installazione a Bagnoli (solo dopo le prove):
     indipendente dalla rete per l'orario.
   - Modem e sensori restano accesi: un relè comandato da un GPIO libero (es. GPIO26) li
     potrebbe spegnere insieme alla Raspberry (altro ~1,5-2 W).
+  - Main temporizzato di Bagnoli (punto 3): non ha ancora il controllo del permesso di
+    spegnere né l'avviso su MAX_BUFFER_SIZE che ha quello di Nisida (punto 4). Da allineare
+    prima di installarlo.
+  - Main temporizzato di Bagnoli (punto 3): aspetta ancora le :00 per misurare (anticipo
+    180 s). Va portato alla logica "misura appena pronta" di Nisida, ricalcolando l'anticipo:
+    con MAX_RETRIES 60 e timeout 2 uno strumento muto costa ~5 min, quindi l'anticipo
+    diventerebbe molto lungo (altro motivo per ridurre MAX_RETRIES).
