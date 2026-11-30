@@ -127,8 +127,10 @@ FINESTRA_ATTESA_S = 600         # accensione non programmata (es. ritorno della 
 ATTESA_SYNC_MAX_S = 120         # all'avvio: secondi massimi di attesa della sincronizzazione NTP (il modem resta acceso)
 ACCETTA_RTC = True              # se NTP non arriva ma c'è un RTC (/dev/rtc0, quello della Strato) l'ora si considera buona
 ORE_SEMPRE_ACCESO = (12,)       # ore in cui la Raspberry resta accesa per collegarsi da remoto (Raspberry Pi Connect):
-                                # con (12,) resta accesa dalla misura delle ~11:56 a quella delle ~12:56, poi si spegne
-                                # (prima del riavvio delle 12:59 del crontab, che così non scatta). () = nessuna finestra
+                                # con (12,) resta accesa dalla misura delle ~11:56 a quella delle 12:55, poi si spegne.
+                                # () = nessuna finestra. Il riavvio giornaliero del crontab di root è alle 03:30
+                                # (spostato il 30/11 dalle 12:59): con la temporizzazione a quell'ora la Raspberry è
+                                # spenta e non scatta; scatta solo se resta sempre accesa (es. MANUTENZIONE)
 FILE_MANUTENZIONE = os.path.join(BASE_DIR, "MANUTENZIONE")   # se esiste, la Raspberry non si spegne (touch MANUTENZIONE / rm MANUTENZIONE)
 STATO_TEMPORIZZAZIONE_FILE = os.path.join(BASE_DIR, "stato_temporizzazione.json")
 MODALITA_PROVA = False          # True solo per una prova: nessuno strumento letto, nessun invio al server,

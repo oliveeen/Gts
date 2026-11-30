@@ -34,7 +34,9 @@ Istruzioni aggiornate: https://github.com/sfera-labs/strato-pi-kernel-module
   - aggiungere il repository APT di Sfera Labs (https://github.com/sfera-labs/apt#install)
   - sudo apt update && sudo apt install stratopi-dkms
   - aggiungere la riga  dtoverlay=stratopi  in /boot/firmware/config.txt
-  - (facoltativo) sudo usermod -a -G stratopi <utente>   per usarlo senza sudo
+  - sudo usermod -a -G stratopi <utente>   per usarlo senza sudo: NECESSARIO se il main gira
+    come servizio con "User=" (Nisida: User=stazione1_bagnoli). Il gruppo stratopi e la regola
+    udev 99-stratopi.rules li crea il pacchetto; senza il gruppo si ha "Permission denied".
   - sudo reboot
 Dopo il riavvio deve esistere la cartella /sys/class/stratopi/.
 Il modulo richiede firmware della Strato >= 4.0 (si legge in /sys/class/stratopi/mcu/fw_version).
@@ -192,9 +194,13 @@ eventuale record in memoria salvato in unsent_logs.json. Cosa cambia nei file:
   - stato_temporizzazione.json: nuovo, ultima ora misurata e ultimo spegnimento.
 Da controllare sulla stazione, perché non dipende dal main: altri lavori pianificati che
 girerebbero mentre la Raspberry è spenta (sudo crontab -l; crontab -l; systemctl list-timers).
-Il riavvio delle 12:59 nel crontab di root non scatta più: la Raspberry resta accesa dalla
-misura delle ~11:56 (ORE_SEMPRE_ACCESO) a quella delle 12:55 e poi si spegne. Se a quell'ora
-fosse accesa per altri motivi, si riavvia e non misura due volte (le 13 sono già coperte).
+Riavvio giornaliero nel crontab di root: a Nisida era "59 12 * * * /bin/sleep 30 && /sbin/reboot";
+il 30/11 è stato spostato a "30 3 * * * /sbin/reboot". Con la temporizzazione alle 03:30 la
+Raspberry è spenta e il riavvio non scatta (cron non recupera i lavori saltati); scatta solo se
+la stazione resta sempre accesa (MANUTENZIONE, errore della Strato, ora non sincronizzata),
+lontano dalle misure (35 min dopo l'ultima, 25 prima della prossima) e fuori dalla finestra
+di accesso delle 12. Alle 12:59 invece, in un caso limite (corrente tornata alle 12:56-12:58,
+NTP lento, strumenti muti), avrebbe potuto interrompere una misura.
 
 Rischi su log e letture (risposta del 30/11):
   - Lettura fallita: come nell'originale il record parte lo stesso con -1 e il messaggio di
@@ -211,7 +217,7 @@ Rischi su log e letture (risposta del 30/11):
   - Un blocco del programma tra la misura e il salvataggio dello stato porta al massimo a una
     misura in più al riavvio.
 
-Prova in ufficio (Salerno), prima di Nisida:
+Prova in ufficio (Salerno), facoltativa (si è deciso di provare direttamente a Nisida):
   - copiare main_temporizzato\main.py in una cartella NUOVA, con MODALITA_PROVA = True e
     PERIODO_S = 1200 (un ciclo ogni 20 minuti, riaccensione 5 minuti prima di :00/:20/:40;
     con 600 lo spento sarebbe di soli ~3 minuti);
@@ -219,21 +225,43 @@ Prova in ufficio (Salerno), prima di Nisida:
   - controllare in logs.json un record ogni 20 minuti e in system.log le righe "Avvio" e
     "Spegnimento".
 
-Installazione a Nisida (solo dopo la prova):
-  1. Controllare OS e servizio:  cat /etc/os-release; uname -r;
-     grep -l main.py /etc/systemd/system/*.service; systemctl cat <servizio>
-  2. Modulo kernel come al punto 1 (repository Sfera, linux-headers-$(uname -r), stratopi-dkms,
-     dtoverlay=stratopi, riavvio), poi "info" con lo script di test.
-  3. Se il servizio ha "User=<utente>" (il main NON gira come root):
-       sudo usermod -a -G stratopi <utente>
-       echo '<utente> ALL=(root) NOPASSWD: /usr/bin/systemctl --no-block poweroff' | sudo tee /etc/sudoers.d/poweroff-stazione
-       sudo chmod 440 /etc/sudoers.d/poweroff-stazione
-       sudo visudo -c        (deve rispondere che i file sono "parsed OK")
-  4. Nella cartella della stazione: cp main.py main_originale.py, poi copiare il nuovo main.py
-     (MODALITA_PROVA = False, PERIODO_S = 3600) e riavviare il servizio.
-  5. Nel log all'avvio deve comparire "permesso di spegnere: root" oppure "sudo"; se c'è
-     "MANCANTE" la stazione resta accesa come oggi.
-  Per tornare indietro: rimettere main_originale.py al posto di main.py e riavviare il servizio.
+Installazione a Nisida
+  La Raspberry di Nisida ha nomi "Bagnoli": host WS-Bagnoli-1, utente stazione1_bagnoli,
+  cartella ~/Desktop/BAGNOLI1_STATION, servizio bagnoli_station.service (User=stazione1_bagnoli,
+  python del venv, ExecStartPre sleep 30, Restart=always).
+  1. [FATTO 30/11] Controllo: Debian 13 trixie, kernel 6.12.62+rpt-rpi-v8 (header già installati).
+     NON lanciare "apt upgrade" da remoto (500 pacchetti aggiornabili, cambierebbe il kernel).
+  2. [FATTO 30/11] Modulo kernel come al punto 1 (repository Sfera, stratopi-dkms 1.30,
+     dtoverlay=stratopi, riavvio). Letto con sudo: firmware 4.4/05, valori 0 / 60 / 5.
+  3. [FATTO 30/11] Permessi (il main NON gira come root):
+       sudo usermod -a -G stratopi stazione1_bagnoli
+     Permesso di spegnere: l'utente ha già sudo senza password
+       (sudo -k; sudo -n -l systemctl --no-block poweroff  ->  esito 0), regola sudoers non necessaria.
+     Se un giorno servisse:
+       echo 'stazione1_bagnoli ALL=(root) NOPASSWD: /usr/bin/systemctl --no-block poweroff' | sudo tee /etc/sudoers.d/poweroff-stazione
+       sudo chmod 440 /etc/sudoers.d/poweroff-stazione; sudo visudo -c   ("parsed OK")
+  4. [FATTO 30/11] Riavvio del crontab di root spostato alle 03:30 (vedi sopra).
+  5. Sostituzione del main, in un momento tra le :46 e le :50 (così non c'è nessun record
+     doppio: il nuovo main non misura, si spegne qualche minuto e si riaccende alle :55):
+       cd ~/Desktop/BAGNOLI1_STATION
+       timedatectl show -p NTPSynchronized --value                       (deve dire yes)
+       curl -fsL "https://raw.githubusercontent.com/oliveeen/Gts/main/WaterStation/Problema%20inverno%202026/Nisida/main.py" | diff - main.py && echo IDENTICO
+                                (il main che gira è proprio quello da cui deriva il nuovo)
+       cp main.py main_originale.py
+       curl -fL -o main_nuovo.py "https://raw.githubusercontent.com/oliveeen/Gts/main/WaterStation/Problema%20inverno%202026/Nisida/main_temporizzato/main.py"
+       venv/bin/python3 -m py_compile main_nuovo.py && echo SINTASSI OK
+       mv main_nuovo.py main.py
+       sudo systemctl restart bagnoli_station.service
+       tail -f system.log
+  6. Nel log, dopo ~35 s: "temporizzazione ATTIVA", "Strato: parametri ... | permesso di
+     spegnere: sudo", poi "Spegnimento: ... riaccensione prevista alle HH:55:00" e la
+     connessione cade. Se c'è "MANCANTE" o un errore della Strato la stazione resta accesa
+     e misura ogni ora come oggi.
+  7. Nei giorni dopo (finestra delle 12): grep -E "Avvio:|Misura per|Spegnimento|Resto acceso|WARNING|ERROR" system.log | tail -40
+     Lo scarto del risveglio deve essere di circa +10 s, come a Salerno.
+  Manutenzione: in una finestra di accensione "touch MANUTENZIONE" nella cartella della
+  stazione la tiene accesa (dalla misura successiva); "rm MANUTENZIONE" riattiva gli spegnimenti.
+  Per tornare indietro: cp main_originale.py main.py e sudo systemctl restart bagnoli_station.service.
 
 
 ------------------------------------------------------------------------------------
