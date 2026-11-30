@@ -21,6 +21,9 @@
 #     (se l'ultima riga è rovinata si leggono quelle precedenti);
 #   - un'accensione non programmata (ritorno della corrente, riavvio) misura e pubblica
 #     subito se l'ora corrente non è ancora coperta, come l'originale all'avvio;
+#   - dopo un'accensione non programmata (es. corrente tolta e ridata a mano sul posto)
+#     resta accesa almeno 10 minuti dall'accensione per collegarsi e creare il file
+#     MANUTENZIONE; allo scadere ricontrolla il file e, se non c'è, si spegne fino alle :55;
 #   - modem, sonda e sensore restano alimentati come prima: la Strato comanda solo la
 #     Raspberry;
 #   - se qualcosa impedisce di spegnere in sicurezza (modulo Strato assente, ora non
@@ -127,6 +130,14 @@ SPENTO_MAX_S = 3600             # limite di sicurezza: qualunque cosa succeda, l
 FINESTRA_ATTESA_S = 600         # accensione non programmata (es. ritorno della corrente) senza la misura dell'ora corrente:
                                 # si misura e pubblica subito, ma se la misura successiva è a meno di 10 minuti si
                                 # aspetta quella (evita due record a pochi minuti di distanza)
+ACCESO_DOPO_AVVIO_NON_PROGRAMMATO_S = 600   # accensione NON programmata dalla Strato (corrente tolta e ridata a mano
+                                # sul posto, ritorno della corrente dopo un guasto, riavvio della Raspberry): resta
+                                # accesa almeno 10 minuti dall'accensione, per collegarsi e creare il file MANUTENZIONE.
+                                # Allo scadere si ricontrolla il file: se c'è resta accesa, altrimenti si spegne fino
+                                # alle :55. Non ritarda mai una misura (se nel frattempo arrivano le :55 si misura e si
+                                # pubblica alle :00 come sempre). Non vale per il riavvio del solo servizio. 0 = niente attesa.
+TOLLERANZA_RISVEGLIO_S = 120    # un avvio conta come programmato se il kernel parte entro 2 minuti dalla riaccensione
+                                # prevista dalla Strato (misurato a Nisida e Salerno: 0-10 s di scarto)
 ATTESA_SYNC_MAX_S = 120         # all'avvio: secondi massimi di attesa della sincronizzazione NTP (il modem resta acceso)
 ACCETTA_RTC = True              # se NTP non arriva ma c'è un RTC (/dev/rtc0, quello della Strato) l'ora si considera buona
 ORE_SEMPRE_ACCESO = (12,)       # ore in cui la Raspberry resta accesa per collegarsi da remoto (Raspberry Pi Connect):
@@ -610,18 +621,38 @@ def spegni_fino_alla_prossima_ora(strato, spento_s, stato):
 def registra_avvio(stato, orologio, up_avvio, up_ora):
     # Scrive nel log quanto è durato l'avvio e di quanto il risveglio reale si è scostato da
     # quello programmato: sono i numeri con cui si regola ANTICIPO_RISVEGLIO_S.
+    # Ritorna True se è il risveglio programmato dalla Strato, False se è un'accensione non
+    # programmata (corrente ridata a mano, ritorno della corrente, riavvio), None se non si
+    # può sapere (/proc/uptime illeggibile).
     previsto = stato.pop("risveglio_previsto", None)
     up = uptime_s()
     if up is None:
-        return
+        return None
     avvio_kernel = time.time() - up
     testo = (f"Avvio: kernel partito alle {hms(avvio_kernel)}, main avviato dopo {up_avvio:.0f} s, "
              f"ora {orologio or 'NON sincronizzata'} dopo {up_ora:.0f} s")
-    if previsto is not None and abs(avvio_kernel - previsto) < 900:
+    programmato = previsto is not None and abs(avvio_kernel - previsto) <= TOLLERANZA_RISVEGLIO_S
+    if programmato:
         testo += f" | risveglio programmato per le {hms(previsto)} (scarto {avvio_kernel - previsto:+.0f} s)"
     else:
         testo += " | avvio non programmato dalla temporizzazione (accensione, riavvio o ritorno della corrente)"
+        if previsto is not None:
+            testo += f"; la Strato l'avrebbe riaccesa alle {hms(previsto)}"
     logging.info(testo)
+    return programmato
+
+
+def accesso_rimanente_s(programmato):
+    # Dopo un'accensione non programmata: secondi che mancano ai
+    # ACCESO_DOPO_AVVIO_NON_PROGRAMMATO_S dall'accensione. Si contano sull'uptime, che non
+    # risente delle correzioni dell'orologio. 0 = nessuna attesa (risveglio programmato,
+    # riavvio del solo servizio a sistema acceso da tempo, tempo già passato).
+    if programmato is not False:
+        return 0.0
+    up = uptime_s()
+    if up is None:
+        return 0.0
+    return max(0.0, ACCESO_DOPO_AVVIO_NON_PROGRAMMATO_S - up)
 
 
 def dati_modalita_prova():
@@ -698,7 +729,7 @@ def main():
 
     # 1) Prima di tutto l'ora giusta: da lei dipendono quando misurare e quanto spegnere.
     orologio = attendi_ora_affidabile(ATTESA_SYNC_MAX_S)
-    registra_avvio(stato, orologio, up_avvio, uptime_s() or 0.0)
+    programmato = registra_avvio(stato, orologio, up_avvio, uptime_s() or 0.0)
     salva_stato_temporizzazione(stato)
     permesso = permesso_di_spegnere()
     if TEMPORIZZAZIONE_ATTIVA:
@@ -736,6 +767,20 @@ def main():
                 logging.info("Ora sincronizzata via NTP")
             ultimo = stato.get("ultimo_campione")
             motivo = motivo_per_restare_acceso(strato, orologio, ultimo, permesso)
+            accesso = accesso_rimanente_s(programmato)
+            if motivo is None and accesso >= 1:
+                # Accensione non programmata (es. corrente tolta e ridata a mano): si resta accesi
+                # fino a ACCESO_DOPO_AVVIO_NON_PROGRAMMATO_S dall'accensione, per collegarsi e
+                # creare il file MANUTENZIONE. Allo scadere si ripassa di qui e si ricontrolla
+                # tutto, file compreso. Se prima arriva la riaccensione delle :55 si misura e si
+                # pubblica come sempre (l'attesa non ritarda mai una misura).
+                fine = time.time() + accesso
+                if fine < prossimo_periodo(time.time(), ultimo) - ANTICIPO_RISVEGLIO_S:
+                    logging.info(f"Avvio non programmato: resto acceso fino alle {hms(fine)} per l'accesso da "
+                                 f"remoto, poi si ricontrolla il file MANUTENZIONE")
+                    dormi_fino_a(fine)
+                    continue
+                motivo = "avvio non programmato (tempo per l'accesso da remoto)"
             if motivo is None:
                 spento = calcola_spento(time.time(), ultimo)
                 if spento is None:

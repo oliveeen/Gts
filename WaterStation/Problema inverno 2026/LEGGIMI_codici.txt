@@ -191,6 +191,29 @@ Funzionamento (schema deciso il 30/11 pomeriggio, dopo il primo ciclo reale):
   - Accensione non programmata (ritorno della corrente, riavvio): se l'ora corrente non è
     pubblicata misura e pubblica subito, come l'originale; se però la misura successiva è a
     meno di 10 minuti (FINESTRA_ATTESA_S) aspetta quella, per non fare due record vicini.
+  - Dopo un'accensione non programmata (aggiunta il 30/11 sera) resta acceso almeno 10 minuti
+    dall'accensione (ACCESO_DOPO_AVVIO_NON_PROGRAMMATO_S = 600). Serve per l'accensione
+    d'urgenza sul posto: si toglie e si ridà corrente alla Strato e si hanno ~9 minuti di Pi
+    Connect (raggiungibile ~40 s dopo l'accensione) per creare il file MANUTENZIONE.
+      * allo scadere dei 10 minuti si ricontrolla il file: se c'è resta acceso, altrimenti
+        si spegne fino alle :55;
+      * se nei 10 minuti arrivano le :55, si misura e si pubblica alle :00 come sempre: la
+        misura non viene mai ritardata, e il file si controlla dopo la pubblicazione;
+      * "non programmata" = il kernel parte a più di 2 minuti (TOLLERANZA_RISVEGLIO_S) dalla
+        riaccensione prevista dalla Strato: corrente ridata a mano, ritorno della corrente
+        dopo un guasto (batteria, BMS, Victron), "sudo reboot". I risvegli programmati hanno
+        uno scarto di 0-10 s e non sono toccati;
+      * il riavvio del solo servizio (systemctl restart, es. installazione) NON dà i 10
+        minuti: si contano dall'avvio del kernel, non del main;
+      * nel log: "Avvio: ... | avvio non programmato ...; la Strato l'avrebbe riaccesa alle
+        HH:55:00" e "Avvio non programmato: resto acceso fino alle HH:MM:SS per l'accesso da
+        remoto, poi si ricontrolla il file MANUTENZIONE";
+      * consumo: trascurabile, sono accensioni rare (~1 Wh ciascuna).
+    Simulati (S18-S19, 32 scenari OK): corrente ridata a mano alle 15:20 (acceso fino alle
+    15:30, poi spento fino alle 15:55), con MANUTENZIONE creato alle 15:27 (resta acceso), alle
+    15:47 (misura alle 15:55 e pubblica alle 16:00 come sempre), con modem riacceso insieme
+    (NTP dopo 120 s), corrente tornata alle 14:20 con l'ora non pubblicata (misura subito,
+    acceso fino alle 14:30), risvegli programmati con 100 s di scarto (nessun minuto in più).
   - Se resta acceso (MANUTENZIONE, finestra delle 12, Strato assente, ora non sincronizzata,
     permesso mancante) misura alle :55 e pubblica alle :00, ogni ora.
   - Finestra delle 12 (ORE_SEMPRE_ACCESO): accesa dalla riaccensione delle 11:55 fino alla
@@ -259,7 +282,9 @@ Installazione a Nisida
        echo 'stazione1_bagnoli ALL=(root) NOPASSWD: /usr/bin/systemctl --no-block poweroff' | sudo tee /etc/sudoers.d/poweroff-stazione
        sudo chmod 440 /etc/sudoers.d/poweroff-stazione; sudo visudo -c   ("parsed OK")
   4. [FATTO 30/11] Riavvio del crontab di root spostato alle 03:30 (vedi sopra).
-  5. [FATTO 30/11 alle 13:04, prima versione "appena pronta"; main_originale.py = originale]
+  5. [FATTO 30/11 alle 13:04, prima versione "appena pronta"; main_originale.py = originale.
+     30/11 ~15:00: installata la versione "misura alle :55, pubblicazione alle :00" (commit 0547fc2).
+     Da installare: la versione con i 10 minuti dopo un'accensione non programmata.]
      Sostituzione del main (in qualsiasi momento: il nuovo main sa dallo stato, o da logs.json,
      quale ora è già pubblicata e non fa doppioni):
        cd ~/Desktop/BAGNOLI1_STATION
@@ -291,6 +316,13 @@ Installazione a Nisida
       misura e pubblica subito, poi si spegne fino alle :55.
     - MAI "sudo poweroff" o "sudo shutdown" a mano: la Strato non viene programmata e la
       Raspberry resta spenta finché qualcuno non toglie e ridà l'alimentazione in stazione.
+  Accensione d'urgenza (Raspberry spenta tra una misura e l'altra):
+    - da remoto non si può: con la Raspberry spenta la riaccende solo la Strato, alle :55;
+    - sul posto: togliere corrente alla Strato per ~10 s e ridarla (solo a Raspberry SPENTA,
+      cioè non tra le :55 e le ~:01, altrimenti si rischia la scheda SD). Resta accesa 10 minuti
+      dall'accensione: entro quel tempo touch MANUTENZIONE, poi si procede come sopra.
+      Spegnendo invece l'uscita LOAD del Victron si spegne anche il modem: Pi Connect torna
+      quando il modem si è ricollegato, quindi restano meno minuti utili.
   Per tornare indietro: cp main_originale.py main.py e sudo systemctl restart bagnoli_station.service.
 
 
