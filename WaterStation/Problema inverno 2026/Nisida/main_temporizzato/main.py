@@ -7,16 +7,20 @@
 # SENZA MODIFICHE: lettura di sonda (ID 6) e sensore di torbidità (ID 8), record JSON,
 # salvataggio e invio sono gli stessi. Cambia solo la gestione del tempo (sezione
 # "TEMPORIZZAZIONE STRATO" e main()):
-#   - a ogni ora, dopo l'invio del dato al server e la scrittura dei log, la Raspberry
-#     si spegne in modo pulito e la Strato Pi Base le toglie corrente;
-#   - la Strato la riaccende ANTICIPO_RISVEGLIO_S secondi (5 minuti) prima dell'ora piena
-#     successiva (es. alle 14:55 per l'ora delle 15:00);
-#   - alla riaccensione il programma aspetta l'ora sincronizzata (NTP) e misura subito,
-#     senza aspettare le :00: il record ha l'orario di quando è pronto (~14:56) e l'invio
-#     al server è concluso prima delle 15:00 anche nel caso peggiore; poi scrive i log e
-#     rispegne;
-#   - un'accensione non programmata (ritorno della corrente, riavvio) misura subito se
-#     l'ora corrente non è ancora coperta, come l'originale all'avvio;
+#   - la Strato riaccende la Raspberry alle xx:55 (ANTICIPO_RISVEGLIO_S = 5 minuti prima
+#     dell'ora piena); il programma aspetta l'ora sincronizzata (NTP) e misura subito
+#     (il record ha l'orario della misura, ~xx:56);
+#   - alle (xx+1):00 pubblica il dato sul server;
+#   - solo dopo aver fatto tutto, log compresi, si spegne in modo pulito e la Strato le
+#     toglie corrente fino alle (xx+1):55; non si spegne se esiste il file MANUTENZIONE;
+#   - tra la riaccensione e la pubblicazione ci sono ~5 minuti per collegarsi da remoto
+#     (Raspberry Pi Connect) e creare il file MANUTENZIONE;
+#   - nessuna doppia pubblicazione: l'ora viene segnata come pubblicata in
+#     stato_temporizzazione.json (scrittura atomica) subito PRIMA dell'invio; se quel file
+#     manca o è rovinato, l'ultima ora si ricava dall'ultimo record valido di logs.json
+#     (se l'ultima riga è rovinata si leggono quelle precedenti);
+#   - un'accensione non programmata (ritorno della corrente, riavvio) misura e pubblica
+#     subito se l'ora corrente non è ancora coperta, come l'originale all'avvio;
 #   - modem, sonda e sensore restano alimentati come prima: la Strato comanda solo la
 #     Raspberry;
 #   - se qualcosa impedisce di spegnere in sicurezza (modulo Strato assente, ora non
@@ -30,7 +34,7 @@
 # su disco (flush + sync) e un eventuale record rimasto in memoria (solo se
 # MAX_BUFFER_SIZE > 1) viene messo in unsent_logs.json, da cui riparte all'invio successivo.
 #
-# File in più rispetto all'originale: stato_temporizzazione.json (ultima ora misurata e
+# File in più rispetto all'originale: stato_temporizzazione.json (ultima ora pubblicata e
 # ultimo spegnimento programmato) e, solo se lo si crea a mano, MANUTENZIONE.
 # Requisiti, prova in ufficio e installazione: LEGGIMI_codici.txt nella cartella
 # "Problema inverno 2026".
@@ -102,35 +106,34 @@ LOG_FILE = os.path.join(BASE_DIR, "logs.json")
 MAX_BUFFER_SIZE = 1
 
 # --- CONFIGURAZIONE TEMPORIZZAZIONE STRATO (risparmio energetico) ---
-# Ogni ora: la Strato Pi Base ridà corrente alla Raspberry ANTICIPO_RISVEGLIO_S secondi prima
-# dell'ora piena; appena pronta la Raspberry misura, invia, scrive i log e si spegne. Con la
-# Raspberry spenta la stazione consuma circa 3,5-4 W in meno (datasheet Strato: 320 mA a 12 V).
+# Ogni ora: la Strato Pi Base ridà corrente alla Raspberry alle xx:55; appena pronta la
+# Raspberry misura, alle (xx+1):00 pubblica il dato, scrive i log e si spegne fino alle
+# (xx+1):55. Tra la riaccensione e la pubblicazione (~5 minuti) ci si può collegare con
+# Raspberry Pi Connect e creare il file MANUTENZIONE per tenerla accesa.
+# Con la Raspberry spenta la stazione consuma circa 3,5-4 W in meno (datasheet Strato: 320 mA a 12 V).
 # MAX_BUFFER_SIZE (sopra) deve restare 1: a ogni spegnimento la memoria si svuota.
 TEMPORIZZAZIONE_ATTIVA = True   # False = comportamento originale (sempre acceso)
 STRATO_SYSFS = "/sys/class/stratopi"   # interfaccia del modulo kernel Sfera Labs "stratopi"
 PERIODO_S = 3600                # una misura all'ora
 ANTICIPO_RISVEGLIO_S = 300      # la corrente torna 5 minuti prima dell'ora piena (es. alle 14:55 per l'ora delle 15).
-                                # Calcolo del 30/11/2026, perché misura, invio e log finiscano prima delle :00:
-                                #   avvio fino al main pronto       ~1,0 min  (prova di Salerno: kernel +10 s, rete +29 s,
-                                #                                             ora NTP +48 s, main dopo i 30 s del servizio ~+60 s)
-                                #   misura, caso peggiore           ~1,1 min  (sonda e sensore muti: 10 tentativi ciascuno,
-                                #                                             ~2 s di attesa della risposta + 1 s di pausa)
-                                #   invio al server, caso peggiore  ~0,8 min  (timeout di 25 s in connessione + 25 s in risposta)
-                                #   margine cautelativo              2,0 min
-                                #   totale 4,9 min -> 5 min. Se cambiano MAX_RETRIES, RETRY_DELAY o il timeout Modbus, va rifatto.
+                                # Serve a due cose: ~5 minuti di stazione raggiungibile prima della pubblicazione (per
+                                # creare il file MANUTENZIONE con calma) e misura pronta prima delle :00 anche nel
+                                # caso peggiore: avvio ~1,0 min (prova di Salerno) + misura con sonda e sensore muti
+                                # ~1,1 min (10 tentativi da ~3 s ciascuno) = ~2,1 min, quasi 3 minuti di margine.
+                                # L'invio al server parte alle :00 e dura al massimo ~0,8 min (timeout 25 s + 25 s).
 ATTESA_SPEGNIMENTO_S = 30       # secondi tra la richiesta di spegnimento e il taglio della corrente (la Raspberry si spegne in ~10-15 s)
 SPENTO_MIN_S = 120              # se lo spegnimento durerebbe meno di così non conviene: si resta accesi fino alla misura
 SPENTO_MAX_S = 3600             # limite di sicurezza: qualunque cosa succeda, la Raspberry si riaccende entro un'ora
 FINESTRA_ATTESA_S = 600         # accensione non programmata (es. ritorno della corrente) senza la misura dell'ora corrente:
-                                # si misura subito, ma se la misura successiva è a meno di 10 minuti si aspetta quella
-                                # (evita due record a pochi minuti di distanza)
+                                # si misura e pubblica subito, ma se la misura successiva è a meno di 10 minuti si
+                                # aspetta quella (evita due record a pochi minuti di distanza)
 ATTESA_SYNC_MAX_S = 120         # all'avvio: secondi massimi di attesa della sincronizzazione NTP (il modem resta acceso)
 ACCETTA_RTC = True              # se NTP non arriva ma c'è un RTC (/dev/rtc0, quello della Strato) l'ora si considera buona
 ORE_SEMPRE_ACCESO = (12,)       # ore in cui la Raspberry resta accesa per collegarsi da remoto (Raspberry Pi Connect):
-                                # con (12,) resta accesa dalla misura delle ~11:56 a quella delle 12:55, poi si spegne.
-                                # () = nessuna finestra. Il riavvio giornaliero del crontab di root è alle 03:30
-                                # (spostato il 30/11 dalle 12:59): con la temporizzazione a quell'ora la Raspberry è
-                                # spenta e non scatta; scatta solo se resta sempre accesa (es. MANUTENZIONE)
+                                # con (12,) resta accesa dalla riaccensione delle 11:55 alla pubblicazione delle 13:00,
+                                # poi si spegne. () = nessuna finestra. Il riavvio giornaliero del crontab di root è
+                                # alle 03:30 (spostato il 30/11 dalle 12:59): con la temporizzazione a quell'ora la
+                                # Raspberry è spenta e non scatta; scatta solo se resta sempre accesa (es. MANUTENZIONE)
 FILE_MANUTENZIONE = os.path.join(BASE_DIR, "MANUTENZIONE")   # se esiste, la Raspberry non si spegne (touch MANUTENZIONE / rm MANUTENZIONE)
 STATO_TEMPORIZZAZIONE_FILE = os.path.join(BASE_DIR, "stato_temporizzazione.json")
 MODALITA_PROVA = False          # True solo per una prova: nessuno strumento letto, nessun invio al server,
@@ -434,19 +437,20 @@ def inizio_periodo(t):
     return math.floor(t / PERIODO_S) * PERIODO_S
 
 
-#   OGNI MISURA "APPARTIENE" A UN'ORA PIENA: quella delle 15:00 si fa nella finestra che si
-#   apre ANTICIPO_RISVEGLIO_S prima (14:55-15:00), appena la Raspberry è pronta (~14:56),
-#   così l'invio è concluso prima delle 15:00. stato_temporizzazione.json ricorda l'ultima ora
-#   misurata ("ultimo_campione"): è così che il programma sa se l'ora è già coperta.
+#   OGNI MISURA "APPARTIENE" A UN'ORA PIENA: quella delle 15:00 si misura appena la Raspberry
+#   è pronta dopo la riaccensione delle 14:55 (~14:56) e si pubblica alle 15:00.
+#   stato_temporizzazione.json ricorda l'ultima ora pubblicata ("ultimo_campione"): è così che
+#   il programma sa se l'ora è già coperta. Viene scritto subito PRIMA dell'invio, così
+#   un'interruzione durante l'invio non porta mai a pubblicare due volte la stessa ora.
 
 def periodo_da_misurare(t, ultimo_campione):
     # Quale ora misurare adesso. Ritorna l'inizio di quell'ora (epoch) oppure None.
-    #  - siamo nella finestra prima dell'ora successiva (es. risveglio programmato, 14:56)
-    #    -> l'ora successiva (15:00), se non è già stata misurata;
-    #  - l'ora corrente non è stata misurata (es. ritorno della corrente alle 14:20)
-    #    -> l'ora corrente, subito, come l'originale all'avvio; ma se la finestra successiva
-    #    si apre entro FINESTRA_ATTESA_S si aspetta quella;
-    #  - altrimenti None (es. riavvio del servizio dopo la misura).
+    #  - siamo nei 5 minuti prima dell'ora successiva (es. risveglio programmato, 14:56)
+    #    -> l'ora successiva (15:00), se non è già stata pubblicata;
+    #  - l'ora corrente non è stata pubblicata (es. ritorno della corrente alle 14:20)
+    #    -> l'ora corrente, subito, come l'originale all'avvio; ma se la misura successiva
+    #    è entro FINESTRA_ATTESA_S si aspetta quella;
+    #  - altrimenti None (es. riavvio del servizio dopo la pubblicazione).
     corrente = inizio_periodo(t)
     prossimo = corrente + PERIODO_S
     if prossimo - t <= ANTICIPO_RISVEGLIO_S:
@@ -460,7 +464,8 @@ def periodo_da_misurare(t, ultimo_campione):
 
 def prossimo_periodo(t, ultimo_campione):
     # L'ora piena della prossima misura: la successiva, oppure quella dopo se la successiva
-    # è già stata misurata (misura fatta nella finestra, es. alle 14:56 per le 15:00).
+    # risulta già pubblicata (per sicurezza, es. se NTP riporta l'orologio indietro di
+    # qualche secondo subito dopo la pubblicazione delle :00).
     prossimo = inizio_periodo(t) + PERIODO_S
     if ultimo_campione == prossimo:
         prossimo += PERIODO_S
@@ -511,6 +516,28 @@ def motivo_per_restare_acceso(strato, orologio, ultimo_campione, permesso):
     ora = datetime.fromtimestamp(ultimo_campione if ultimo_campione is not None else time.time()).hour
     if ora in ORE_SEMPRE_ACCESO:
         return f"finestra giornaliera di accensione (ore {ora})"
+    return None
+
+
+def ultimo_campione_da_logs_json():
+    # Ripiego se stato_temporizzazione.json manca o è illeggibile: l'ora a cui appartiene
+    # l'ultimo record VALIDO di logs.json. Si legge dal fondo del file; se l'ultima riga è
+    # rovinata (es. scrittura interrotta da un taglio di corrente) si risale alle precedenti.
+    # Nel dubbio l'ora conta come già pubblicata: meglio un dato in meno che uno doppio.
+    try:
+        with open(LOG_FILE, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 65536))      # bastano le ultime righe
+            righe = f.read().decode("utf-8", errors="replace").splitlines()
+    except Exception:
+        return None
+    for riga in reversed(righe):
+        try:
+            t = datetime.strptime(json.loads(riga)["timestamp"], '%Y-%m-%d %H:%M:%S').timestamp()
+        except Exception:
+            continue                              # riga rovinata o incompleta: si passa alla precedente
+        # misura fatta nei 5 minuti prima dell'ora piena -> appartiene a quell'ora
+        return inizio_periodo(t + ANTICIPO_RISVEGLIO_S)
     return None
 
 
@@ -604,8 +631,9 @@ def dati_modalita_prova():
     return probe, "MODALITA_PROVA: strumenti non letti"
 
 
-def esegui_ciclo_misura(client, json_buffer):
-    # Corpo del ciclo del main originale, invariato salvo i rami MODALITA_PROVA.
+def misura_e_registra(client, json_buffer):
+    # Prima parte del ciclo del main originale (lettura strumenti, record, logs.json),
+    # invariata salvo il ramo MODALITA_PROVA.
     if MODALITA_PROVA:
         probe_data, probe_error = dati_modalita_prova()
     else:
@@ -622,6 +650,10 @@ def esegui_ciclo_misura(client, json_buffer):
     with open(LOG_FILE, "a") as lf: lf.write(json.dumps(data_to_send) + "\n")
     json_buffer.append(data_to_send)
 
+
+def pubblica(client, json_buffer):
+    # Seconda parte del ciclo del main originale (invio al server, coda unsent_logs.json),
+    # invariata salvo il ramo MODALITA_PROVA.
     if MODALITA_PROVA:
         logging.info("MODALITA_PROVA: record salvato in logs.json, invio al server saltato")
         json_buffer.clear()
@@ -656,6 +688,13 @@ def main():
 
     strato = StratoPi()
     stato = carica_stato_temporizzazione()
+    if stato.get("ultimo_campione") is None:
+        # Stato mancante o rovinato (o prima installazione): ultima ora ricavata da logs.json
+        da_log = ultimo_campione_da_logs_json()
+        if da_log is not None:
+            stato["ultimo_campione"] = da_log
+            logging.warning(f"stato_temporizzazione.json mancante o illeggibile: ultima ora pubblicata "
+                            f"ricavata da logs.json ({datetime.fromtimestamp(da_log).strftime('%d/%m %H:%M')})")
 
     # 1) Prima di tutto l'ora giusta: da lei dipendono quando misurare e quanto spegnere.
     orologio = attendi_ora_affidabile(ATTESA_SYNC_MAX_S)
@@ -672,15 +711,26 @@ def main():
 
     try:
         while True:           # ciclo infinito: una misura per ora
-            # 2) Misura subito, se c'è un'ora da misurare
+            # 2) Misura subito, se c'è un'ora da misurare; pubblicazione all'ora piena
             periodo = periodo_da_misurare(time.time(), stato.get("ultimo_campione"))
             if periodo is not None:
                 logging.info(f"Misura per l'ora delle {hms(periodo)[:5]}")
-                esegui_ciclo_misura(client, json_buffer)
+                misura_e_registra(client, json_buffer)
+                if time.time() < periodo:
+                    # Fino alle :00 la stazione resta accesa e raggiungibile: si può creare il
+                    # file MANUTENZIONE, che viene controllato solo dopo la pubblicazione.
+                    logging.info(f"Pubblicazione alle {hms(periodo)} (fino ad allora si può creare il file MANUTENZIONE)")
+                    dormi_fino_a(periodo)
+                # Da qui l'ora conta come pubblicata: lo stato si salva PRIMA dell'invio, così
+                # un'interruzione durante l'invio non porta mai a ripubblicare la stessa ora.
+                # (Un'interruzione prima di questo punto fa solo ripetere la misura, che non
+                # era ancora stata inviata.)
                 stato["ultimo_campione"] = periodo
                 salva_stato_temporizzazione(stato)
+                pubblica(client, json_buffer)
 
-            # 3) Spegnimento fino alla misura successiva, se si può fare in sicurezza
+            # 3) Spegnimento fino alla riaccensione successiva (xx:55), solo dopo aver fatto
+            #    tutto (misura, pubblicazione, log) e se si può fare in sicurezza
             if orologio is None and ntp_sincronizzato():
                 orologio = "NTP"
                 logging.info("Ora sincronizzata via NTP")
@@ -700,8 +750,8 @@ def main():
                             time.sleep(60)
                     motivo = "errore della Strato (vedi messaggio precedente)"
 
-            # 4) Si resta accesi: si aspetta l'apertura della finestra della misura successiva
-            #    (es. 15:55 per le 16:00), come se la Strato avesse riacceso la Raspberry
+            # 4) Si resta accesi: si aspetta l'ora della riaccensione successiva (es. 15:55 per
+            #    le 16:00) e si prosegue come se la Strato avesse riacceso la Raspberry
             prossima = prossimo_periodo(time.time(), ultimo) - ANTICIPO_RISVEGLIO_S
             logging.info(f"Resto acceso fino alla prossima misura (alle {hms(prossima)}): {motivo}")
             dormi_fino_a(prossima)

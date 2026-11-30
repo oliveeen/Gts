@@ -156,28 +156,45 @@ sensore ID 8, MAX_RETRIES 10), che resta INVARIATA. Il nuovo file è costruito c
 l'originale riga per riga; verificato con confronto dell'AST: tutte le funzioni e le
 costanti dell'originale sono IDENTICHE, il corpo del ciclo è uguale salvo i rami MODALITA_PROVA.
 
-Funzionamento (versione definitiva del 30/11, "misura appena pronta"):
-  - la Strato ridà corrente ANTICIPO_RISVEGLIO_S = 300 s (5 minuti) prima dell'ora piena,
-    es. alle 14:55 per l'ora delle 15:00;
-  - appena il main è pronto (ora NTP sincronizzata, ~14:56) misura SUBITO, invia, scrive i
-    log e rispegne (~14:57); la Strato toglie corrente 30 s dopo e la ridà alle 15:55.
-    Raspberry accesa ~2,5 minuti all'ora invece di 60;
-  - il record ha l'orario di quando è stato fatto (~14:56), non 15:00; l'invio è sempre
-    concluso prima delle 15:00;
-  - i 5 minuti: avvio ~1,0 min (prova di Salerno) + misura nel caso peggiore ~1,1 min
-    (sonda e sensore muti, 10 tentativi da ~3 s ciascuno) + invio nel caso peggiore ~0,8 min
-    (timeout 25 s + 25 s) + 2 min di margine = 4,9 -> 5. Simulato anche il caso peggiore di
-    tutto insieme più NTP lento (120 s): invio concluso 12 s prima delle :00. Se cambiano
-    MAX_RETRIES, RETRY_DELAY o il timeout Modbus, l'anticipo va ricalcolato.
-  - Come sa se un'ora è già stata misurata: NON guarda i log né l'esito dell'invio, ma
-    stato_temporizzazione.json ("ultimo_campione" = l'ora piena dell'ultima misura), scritto
-    subito dopo ogni misura in modo atomico (file temporaneo + rename). Se il file manca o è
-    illeggibile si misura comunque: al massimo un record in più, mai uno in meno.
-  - Accensione non programmata (ritorno della corrente, riavvio): se la misura dell'ora
-    corrente manca la fa subito, come l'originale; se però la misura successiva è a meno di
-    10 minuti (FINESTRA_ATTESA_S) aspetta quella, per non fare due record a pochi minuti.
+Funzionamento (schema deciso il 30/11 pomeriggio, dopo il primo ciclo reale):
+  - xx:55       la Strato ridà corrente (ANTICIPO_RISVEGLIO_S = 300 s);
+  - ~xx:56      main pronto (ora NTP sincronizzata): misura subito sonda e sensore; il record
+                va in logs.json con l'orario della misura (~xx:56);
+  - (xx+1):00   pubblica il dato sul server (non al secondo: con server lento fino a ~:01);
+  - poi         solo dopo aver fatto tutto, log compresi (flush + sync), si spegne, a meno
+                che esista il file MANUTENZIONE; la Strato toglie corrente 30 s dopo;
+  - (xx+1):55   nuova riaccensione, e così via.
+  Tra la riaccensione e la pubblicazione ci sono ~5 minuti di stazione raggiungibile con
+  Pi Connect (dalle ~xx:55:40 alle (xx+1):00): è il tempo per creare il file MANUTENZIONE
+  con calma, perché il file si controlla solo DOPO la pubblicazione. Raspberry accesa
+  ~5,5 minuti all'ora invece di 60.
+  - Perché 5 minuti bastano anche al caso peggiore: avvio ~1,0 min (prova di Salerno) +
+    misura con sonda e sensore muti ~1,1 min (10 tentativi da ~3 s ciascuno) = ~2,1 min:
+    la misura è pronta prima delle :00 con quasi 3 minuti di margine. L'invio parte alle :00
+    e dura al massimo ~0,8 min (timeout 25 s + 25 s). Simulato il caso peggiore di tutto
+    insieme più NTP lento (120 s): misura pronta alle :58:58, pubblicazione conclusa alle
+    :00:50. Se cambiano MAX_RETRIES, RETRY_DELAY o il timeout Modbus, va ricontrollato.
+  - Nessuna doppia pubblicazione. Il programma sa se un'ora è già stata pubblicata da
+    stato_temporizzazione.json ("ultimo_campione" = l'ora piena dell'ultima pubblicazione),
+    scritto in modo atomico (file temporaneo + rename) subito PRIMA dell'invio:
+      * interruzione tra misura e pubblicazione (es. servizio fermato alle :58): al riavvio
+        si rimisura e si pubblica una volta sola;
+      * interruzione durante l'invio: l'ora conta già come pubblicata, non si ripubblica
+        (nel dubbio meglio un dato in meno che uno doppio);
+      * file di stato mancante o illeggibile: l'ultima ora si ricava dall'ultimo record
+        valido di logs.json, leggendo dal fondo; se l'ultima riga è rovinata (scrittura
+        interrotta) si risale alle righe precedenti. Vale anche alla prima installazione:
+        il nuovo main riconosce la misura delle :00 fatta dal main originale.
+    Resta un caso che non dipende dal main: se il server riceve il dato ma risponde dopo il
+    timeout di 25 s, il main originale lo considera non inviato e lo rimanda l'ora dopo
+    (doppione lato server; comportamento dell'originale, da sistemare con Alfredo).
+  - Accensione non programmata (ritorno della corrente, riavvio): se l'ora corrente non è
+    pubblicata misura e pubblica subito, come l'originale; se però la misura successiva è a
+    meno di 10 minuti (FINESTRA_ATTESA_S) aspetta quella, per non fare due record vicini.
   - Se resta acceso (MANUTENZIONE, finestra delle 12, Strato assente, ora non sincronizzata,
-    permesso mancante) misura ogni ora alle :55, all'apertura della finestra.
+    permesso mancante) misura alle :55 e pubblica alle :00, ogni ora.
+  - Finestra delle 12 (ORE_SEMPRE_ACCESO): accesa dalla riaccensione delle 11:55 fino alla
+    pubblicazione delle 13:00.
   - Prima di spegnere controlla di avere il permesso di farlo (root, oppure regola sudoers):
     se manca resta acceso e lo scrive nel log, invece di lasciare che la Strato tagli la
     corrente a sistema acceso.
@@ -188,10 +205,11 @@ LOG DURANTE LO SPEGNIMENTO: il main di Nisida scrive solo nel ciclo di misura (s
 logs.json, unsent_logs.json); tra una misura e l'altra dorme e basta, quindi con la
 Raspberry spenta non si perde nulla. Prima di spegnere: flush dei log, sync del disco,
 eventuale record in memoria salvato in unsent_logs.json. Cosa cambia nei file:
-  - logs.json: un record all'ora come oggi, ma con orario ~:56 invece di :00;
-  - system.log: a ogni accensione 4-5 righe in più ("Avvio Stazione", "Avvio: kernel...",
-    "Strato: ...", "Misura per l'ora delle ...", "Spegnimento: ..."), ~120 righe al giorno;
-  - stato_temporizzazione.json: nuovo, ultima ora misurata e ultimo spegnimento.
+  - logs.json: un record all'ora come oggi, ma con orario ~:56 (ora della misura) invece di :00;
+  - system.log: a ogni accensione 5-6 righe in più ("Avvio Stazione", "Avvio: kernel...",
+    "Strato: ...", "Misura per l'ora delle ...", "Pubblicazione alle ...", "Spegnimento: ..."),
+    ~140 righe al giorno;
+  - stato_temporizzazione.json: nuovo, ultima ora pubblicata e ultimo spegnimento.
 Da controllare sulla stazione, perché non dipende dal main: altri lavori pianificati che
 girerebbero mentre la Raspberry è spenta (sudo crontab -l; crontab -l; systemctl list-timers).
 Riavvio giornaliero nel crontab di root: a Nisida era "59 12 * * * /bin/sleep 30 && /sbin/reboot";
@@ -214,8 +232,8 @@ Rischi su log e letture (risposta del 30/11):
     scrittura atomica; un taglio di corrente brusco (batteria, BMS) proprio in quei secondi
     può perdere la coda dei record non inviati (logs.json li conserva comunque). Da
     sistemare nel miglioramento del codice di Alfredo.
-  - Un blocco del programma tra la misura e il salvataggio dello stato porta al massimo a una
-    misura in più al riavvio.
+  - Un'interruzione tra la misura e la pubblicazione fa solo ripetere la misura al riavvio
+    (il primo record era rimasto solo in logs.json, non era stato inviato).
 
 Prova in ufficio (Salerno), facoltativa (si è deciso di provare direttamente a Nisida):
   - copiare main_temporizzato\main.py in una cartella NUOVA, con MODALITA_PROVA = True e
@@ -241,26 +259,38 @@ Installazione a Nisida
        echo 'stazione1_bagnoli ALL=(root) NOPASSWD: /usr/bin/systemctl --no-block poweroff' | sudo tee /etc/sudoers.d/poweroff-stazione
        sudo chmod 440 /etc/sudoers.d/poweroff-stazione; sudo visudo -c   ("parsed OK")
   4. [FATTO 30/11] Riavvio del crontab di root spostato alle 03:30 (vedi sopra).
-  5. Sostituzione del main, in un momento tra le :46 e le :50 (così non c'è nessun record
-     doppio: il nuovo main non misura, si spegne qualche minuto e si riaccende alle :55):
+  5. [FATTO 30/11 alle 13:04, prima versione "appena pronta"; main_originale.py = originale]
+     Sostituzione del main (in qualsiasi momento: il nuovo main sa dallo stato, o da logs.json,
+     quale ora è già pubblicata e non fa doppioni):
        cd ~/Desktop/BAGNOLI1_STATION
        timedatectl show -p NTPSynchronized --value                       (deve dire yes)
-       curl -fsL "https://raw.githubusercontent.com/oliveeen/Gts/main/WaterStation/Problema%20inverno%202026/Nisida/main.py" | diff - main.py && echo IDENTICO
-                                (il main che gira è proprio quello da cui deriva il nuovo)
-       cp main.py main_originale.py
+       curl -fsL "https://raw.githubusercontent.com/oliveeen/Gts/main/WaterStation/Problema%20inverno%202026/Nisida/main.py" | diff - main_originale.py && echo IDENTICO
+                                (l'originale salvato è proprio quello da cui deriva il nuovo)
        curl -fL -o main_nuovo.py "https://raw.githubusercontent.com/oliveeen/Gts/main/WaterStation/Problema%20inverno%202026/Nisida/main_temporizzato/main.py"
        venv/bin/python3 -m py_compile main_nuovo.py && echo SINTASSI OK
        mv main_nuovo.py main.py
        sudo systemctl restart bagnoli_station.service
        tail -f system.log
+     (Alla prima installazione in assoluto, prima del curl: cp main.py main_originale.py.)
   6. Nel log, dopo ~35 s: "temporizzazione ATTIVA", "Strato: parametri ... | permesso di
-     spegnere: sudo", poi "Spegnimento: ... riaccensione prevista alle HH:55:00" e la
-     connessione cade. Se c'è "MANCANTE" o un errore della Strato la stazione resta accesa
-     e misura ogni ora come oggi.
-  7. Nei giorni dopo (finestra delle 12): grep -E "Avvio:|Misura per|Spegnimento|Resto acceso|WARNING|ERROR" system.log | tail -40
+     spegnere: sudo"; se l'ora è già pubblicata subito "Spegnimento: ... riaccensione prevista
+     alle HH:55:00" e la connessione cade. Se c'è "MANCANTE" o un errore della Strato la
+     stazione resta accesa e misura ogni ora come oggi.
+  7. Nei giorni dopo (finestra delle 12): grep -E "Avvio:|Misura per|Pubblicazione|Invio|Spegnimento|Resto acceso|WARNING|ERROR" system.log | tail -40
      Lo scarto del risveglio deve essere di circa +10 s, come a Salerno.
-  Manutenzione: in una finestra di accensione "touch MANUTENZIONE" nella cartella della
-  stazione la tiene accesa (dalla misura successiva); "rm MANUTENZIONE" riattiva gli spegnimenti.
+  Manutenzione (es. script di calibrazione su richiesta del cliente, con un'ora di anticipo):
+    - tra la riaccensione e la pubblicazione (~xx:56-:00) o nella finestra delle 12:
+        touch ~/Desktop/BAGNOLI1_STATION/MANUTENZIONE
+      (file vuoto, nome esatto, senza estensione); dopo la pubblicazione nel log compare
+      "Resto acceso ... file MANUTENZIONE presente";
+    - prima dello script di calibrazione, per liberare la seriale:
+        sudo systemctl stop bagnoli_station.service
+    - a fine lavoro:
+        rm ~/Desktop/BAGNOLI1_STATION/MANUTENZIONE && sudo systemctl start bagnoli_station.service
+      (se il servizio era rimasto attivo: restart al posto di start). Se l'ora non è coperta
+      misura e pubblica subito, poi si spegne fino alle :55.
+    - MAI "sudo poweroff" o "sudo shutdown" a mano: la Strato non viene programmata e la
+      Raspberry resta spenta finché qualcuno non toglie e ridà l'alimentazione in stazione.
   Per tornare indietro: cp main_originale.py main.py e sudo systemctl restart bagnoli_station.service.
 
 
